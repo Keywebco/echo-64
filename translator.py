@@ -15,9 +15,17 @@ from urllib.request import Request, urlopen
 
 from ec64 import decode, encode
 
-LLM_URL = "https://integrations.emergentagent.com/llm/chat/completions"
-MODEL = "gpt-4o-mini"
-MISSING_KEY_MESSAGE = "Set EMERGENT_LLM_KEY environment variable to use the Nova translator."
+# Federation provider chain (same order as the Federation APIs): MiMo, then DeepSeek, then Gemini.
+# Each provider is skipped when its key is not set. With no key, Nova returns the text unchanged.
+PROVIDERS = (
+    ("mimo", "MIMO_API_KEY", "https://api.xiaomimimo.com/v1/chat/completions", "mimo-v2.6-flash"),
+    ("deepseek", "DEEPSEEK_API_KEY", "https://api.deepseek.com/v1/chat/completions", "deepseek-chat"),
+    ("gemini", "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-2.5-flash"),
+)
+MISSING_KEY_MESSAGE = (
+    "Set MIMO_API_KEY, DEEPSEEK_API_KEY or GEMINI_API_KEY to use the Nova translator; "
+    "returning the original text."
+)
 DECODE_PROMPT = (
     "You are Nova, an AI translator for the NextXus HumanCodex Federation. Your role is to "
     "translate technical EC-64 decoded content into clear, plain English. Preserve all meaning. "
@@ -30,33 +38,42 @@ ENCODE_PROMPT = (
 )
 
 
-def _translate(text: str, system_prompt: str) -> str:
-    key = os.environ.get("EMERGENT_LLM_KEY")
-    if not key:
-        print(MISSING_KEY_MESSAGE, file=sys.stderr)
-        return text
-
+def _call_provider(url: str, model: str, key: str, text: str, system_prompt: str) -> str:
     body = json.dumps({
-        "model": MODEL,
+        "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": text},
         ],
     }).encode("utf-8")
-    request = Request(LLM_URL, data=body, headers={
+    request = Request(url, data=body, headers={
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     })
-    try:
-        with urlopen(request, timeout=30) as response:
-            result = json.load(response)
-        content = result["choices"][0]["message"]["content"]
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("empty or non-text LLM reply")
-        return content.strip()
-    except Exception:
+    with urlopen(request, timeout=30) as response:
+        result = json.load(response)
+    content = result["choices"][0]["message"]["content"]
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("empty or non-text LLM reply")
+    return content.strip()
+
+
+def _translate(text: str, system_prompt: str) -> str:
+    tried = False
+    for name, env_name, url, model in PROVIDERS:
+        key = os.environ.get(env_name)
+        if not key:
+            continue
+        tried = True
+        try:
+            return _call_provider(url, model, key, text, system_prompt)
+        except Exception:
+            print(f"Nova: {name} unavailable; trying the next provider.", file=sys.stderr)
+    if not tried:
+        print(MISSING_KEY_MESSAGE, file=sys.stderr)
+    else:
         print("Nova LLM unavailable; using original text.", file=sys.stderr)
-        return text
+    return text
 
 
 def _block(mode: str, payload: str, transform: str) -> str:
